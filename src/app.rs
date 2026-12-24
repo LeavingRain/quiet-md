@@ -560,6 +560,8 @@ pub struct Workspace {
     pub(crate) tabs: crate::tabs::Layout,
     /// What the tab just brought forward still has to open (`tabs::came_forward`).
     pub(crate) tab_pending: Option<String>,
+    /// A new document that exists only in this tab's memory until its first save (#906).
+    pub(crate) untitled: Option<crate::tabs::Untitled>,
     pub status: SaveStatus,
     pub row_menu: Option<RowMenu>,
     /// The document and its folder's count of conflict records the editor's bars were read for.
@@ -909,6 +911,7 @@ impl Workspace {
             sidebar,
             tabs: Default::default(),
             tab_pending: None,
+            untitled: None,
             trash: vec![],
             trash_page,
             folder_tables,
@@ -1352,7 +1355,47 @@ impl Workspace {
         // 阅读位置: back to where this document was left, on its first frame.
         let caret = self.saved_caret(id);
         editor.update(cx, |e, _| { e.restore_top = top; if let Some(c) = caret { e.put_caret(c) } });
-        self.editor_sub = Some(cx.subscribe_in(&editor, window, |this, ed, ev: &EditorEvent, window, cx| match ev {
+        self.watch_editor(&editor, window, cx);
+        // Opening a document puts the caret in it, unless the user is typing a search.
+        // Not on iOS, where a focused editor brings up the keyboard: a tap in the text does.
+        if !self.search_open && !cfg!(mobile) {
+            { let f = editor.read(cx).focus.clone(); window.focus(&f, cx); }
+        }
+        // A 画板 opens straight into its board, over the whole window.
+        editor.update(cx, |e, cx| { e.open_board_file(window, cx); e.open_table_file(window, cx); });
+        self.hold_visit(id, cx);
+        if let Some(m) = self.store.touch(id) && self.entries.iter().any(|e| e.id == id) {
+            self.edit_rows_everywhere(cx, |rows| if let Some(e) = rows.iter_mut().find(|e| e.id == id) { e.meta.opened = m.opened; });
+        }
+        self.schedule_view_state(cx);
+        if let Some(previous) = &self.current
+            && self.document_peers(previous, window, cx).is_empty() { self.store.forget_loaded(previous); }
+        self.editor = Some(editor);
+        self.current = Some(id.to_string());
+        // The disk loop looks at the new document's file now (a page read off the main thread may have
+        // been written meanwhile, its change reported while another was open), and follows its folder
+        // if it is outside the top-level folders.
+        crate::disk_watch::look_again();
+        // Pasted images, 数据库 and 画板 belong to this document's top-level folder, and it has its own look.
+        if self.store.set_active(id) { cx.defer(crate::app::settings::top_switched); }
+        // Web images pasted earlier whose download landed after it closed (#220).
+        if let Some(e) = self.editor.clone() { e.update(cx, |e, cx| e.adopt_remote(cx)); }
+        crate::quick_note::used(id, cx);
+        self.nav.visit(id);
+        // The sidebar's folders stay as they are (#556): a hidden page marks its folded folder (`here_row`).
+        self.sync_sub_pages(cx);
+        self.status = SaveStatus::Idle;
+        self.row_menu = None;
+        self.doc_menu = false;
+        self.doc_sub = None;
+        self.mode_menu = false;
+        cx.notify();
+        true
+    }
+
+    /// Subscribe to the front editor's events (shared by a disk document and an untitled one).
+    pub(crate) fn watch_editor(&mut self, editor: &Entity<Editor>, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor_sub = Some(cx.subscribe_in(editor, window, |this, ed, ev: &EditorEvent, window, cx| match ev {
             // a tab behind (tabs.rs): only what touches the library is the window's
             EditorEvent::LibraryChanged | EditorEvent::NoteSaved(_) => this.library_event(ev, cx),
             _ if this.editor.as_ref() != Some(ed) => {}
@@ -1368,7 +1411,9 @@ impl Workspace {
             EditorEvent::Unlock => if let Some(id) = this.current.clone() { if this.store.lock_of(&id) == Some(crate::store::LockedBy::Own) { this.set_locked(&id, false, window, cx) } else { crate::lock_ui::refuse(&this.store, &id, this.window, cx); } },
             EditorEvent::Info(info) => this.set_info_row(*info),
             EditorEvent::Save => {
-                if !this.flush(cx) { this.confirm = Some(Confirm::SaveFailed); cx.notify(); }
+                if this.is_untitled() {
+                    if !this.save_untitled(cx) { this.confirm = Some(Confirm::SaveFailed); cx.notify(); }
+                } else if !this.flush(cx) { this.confirm = Some(Confirm::SaveFailed); cx.notify(); }
             }
             EditorEvent::Search(q) => {
                 this.open_search(window, cx);
@@ -1411,41 +1456,6 @@ impl Workspace {
                 }
             }
         }));
-        // Opening a document puts the caret in it, unless the user is typing a search.
-        // Not on iOS, where a focused editor brings up the keyboard: a tap in the text does.
-        if !self.search_open && !cfg!(mobile) {
-            { let f = editor.read(cx).focus.clone(); window.focus(&f, cx); }
-        }
-        // A 画板 opens straight into its board, over the whole window.
-        editor.update(cx, |e, cx| { e.open_board_file(window, cx); e.open_table_file(window, cx); });
-        self.hold_visit(id, cx);
-        if let Some(m) = self.store.touch(id) && self.entries.iter().any(|e| e.id == id) {
-            self.edit_rows_everywhere(cx, |rows| if let Some(e) = rows.iter_mut().find(|e| e.id == id) { e.meta.opened = m.opened; });
-        }
-        self.schedule_view_state(cx);
-        if let Some(previous) = &self.current
-            && self.document_peers(previous, window, cx).is_empty() { self.store.forget_loaded(previous); }
-        self.editor = Some(editor);
-        self.current = Some(id.to_string());
-        // The disk loop looks at the new document's file now (a page read off the main thread may have
-        // been written meanwhile, its change reported while another was open), and follows its folder
-        // if it is outside the top-level folders.
-        crate::disk_watch::look_again();
-        // Pasted images, 数据库 and 画板 belong to this document's top-level folder, and it has its own look.
-        if self.store.set_active(id) { cx.defer(crate::app::settings::top_switched); }
-        // Web images pasted earlier whose download landed after it closed (#220).
-        if let Some(e) = self.editor.clone() { e.update(cx, |e, cx| e.adopt_remote(cx)); }
-        crate::quick_note::used(id, cx);
-        self.nav.visit(id);
-        // The sidebar's folders stay as they are (#556): a hidden page marks its folded folder (`here_row`).
-        self.sync_sub_pages(cx);
-        self.status = SaveStatus::Idle;
-        self.row_menu = None;
-        self.doc_menu = false;
-        self.doc_sub = None;
-        self.mode_menu = false;
-        cx.notify();
-        true
     }
 
     /// ⌘N / the 文件 menu: create the 快捷新建 type (a fixed one, or the last
@@ -1939,6 +1949,13 @@ impl Workspace {
 
     pub(crate) fn schedule_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.previewing(cx) { return }
+        // An untitled document is never written by the autosave: only Ctrl+S / 保存 creates its file (#906).
+        if self.is_untitled() {
+            self.unsaved = true;
+            if self.dirty_since.is_none() { self.dirty_since = Some(Instant::now()); }
+            cx.notify();
+            return
+        }
         self.status = SaveStatus::Saving;
         if !self.unsaved || self.dirty_since.is_none() {
             self.dirty_since = Some(Instant::now());
@@ -2009,6 +2026,8 @@ impl Workspace {
     pub(crate) fn refresh_external(&mut self, on_stack: Option<gpui::WindowId>, cx: &mut Context<Self>) -> bool {
         if self.previewing(cx) || self.store.file_task_busy() || self.tree_writes_pending() || matches!(self.confirm, Some(Confirm::SaveFailed)) { return false }
         let Some(id) = self.current.clone() else { return true };
+        // An untitled document has no file on disk to refresh from (#906).
+        if self.is_untitled() { return true }
         if !self.unsaved { self.follow_moved_links(cx); }
         if self.store.kind(&id) == crate::doc_kind::DocKind::Table { return true }
         if self.unsaved {
@@ -2093,6 +2112,8 @@ impl Workspace {
     /// that failed: the changes stay pending (a later save retries them) and
     /// the top bar shows the error.
     pub fn flush(&mut self, cx: &mut Context<Self>) -> bool {
+        // An untitled document stays in memory until its first explicit save (#906).
+        if self.is_untitled() { return true }
         // 数据库 write their own files; a cell still being edited goes in first (leaving the page drops its view)
         if let Some(ed) = self.editor.clone() { ed.update(cx, |e, cx| e.commit_tables(cx)); }
         self.flush_in_use(cx)
@@ -2101,6 +2122,7 @@ impl Workspace {
     /// `flush` under someone still at work in the page (the autosave, a round of sync): a cell being
     /// edited stays open and is kept when it is done, never shut halfway through a word.
     pub(crate) fn flush_in_use(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.is_untitled() { return true }
         // One on another thread lands first: this save then starts from what it wrote.
         self.finish_save_job(cx);
         let Some((id, ed)) = self.save_target(true, cx) else { return true };
@@ -2110,6 +2132,44 @@ impl Workspace {
         let since = self.dirty_since.and_then(|t| web_time::SystemTime::now().checked_sub(t.elapsed()));
         let r = self.store.with(Some(&id), |s| s.save_editor_naming_later_since(&id, doc, since));
         self.after_saving(&id, &ed, row, r, true, cx)
+    }
+
+    /// The page in front is a new document that has not been written to disk yet (#906).
+    pub(crate) fn is_untitled(&self) -> bool {
+        self.untitled.as_ref().is_some_and(|u| self.current.as_deref() == Some(u.id.as_str()))
+    }
+
+    /// Ctrl+S on an untitled document: now give it a real UUID, an index entry and a file.
+    pub(crate) fn save_untitled(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(u) = self.untitled.clone() else { return true };
+        let Some(ed) = self.editor.clone() else { return true };
+        let doc = ed.read(cx).core.doc.clone();
+        let made = if let Some(parent) = u.parent.as_deref() {
+            if u.markdown { self.store.create_markdown_in(&doc, "", Some(parent)) } else { self.store.create_from_in(&doc, Some(parent)) }
+        } else if u.markdown { self.store.create_markdown(&doc, "") }
+        else { self.store.create_from(&doc) };
+        let id = match made {
+            Ok(id) => id,
+            Err(e) => {
+                self.status = SaveStatus::Failed(crate::localized_format!("保存失败：{}", "Could not save: {}", crate::l10n::diagnostic(&e.to_string())));
+                cx.notify();
+                return false
+            }
+        };
+        ed.update(cx, |e, cx| { e.doc_id = id.clone(); cx.notify(); });
+        self.current = Some(id.clone());
+        self.untitled = None;
+        self.entries.set(self.store.list());
+        self.sort(cx);
+        self.reveal_in_tree(&id, cx);
+        self.store.saved(&id);
+        self.status = SaveStatus::Saved;
+        self.unsaved = false;
+        self.dirty_since = None;
+        self.save_task = None;
+        self.tabs_changed(cx);
+        cx.notify();
+        true
     }
 
     /// What a save of the open page writes, when it has one to write (`unsaved`): the table
@@ -2297,6 +2357,24 @@ impl Workspace {
     /// changes are given up. Either way the held-back action runs once the
     /// document no longer needs saving.
     pub(crate) fn resolve_save_failed(&mut self, retry: bool, window: &mut Window, cx: &mut Context<Self>) {
+        // An untitled document has no disk copy to reload from: retry its first save, or discard it.
+        if self.is_untitled() {
+            if retry {
+                if !self.save_untitled(cx) { self.confirm = Some(Confirm::SaveFailed); return }
+            } else {
+                self.untitled = None;
+                self.editor = None;
+                self.editor_sub = None;
+                self.current = None;
+                self.view = crate::shell::View::Default;
+                self.unsaved = false;
+                self.dirty_since = None;
+                self.status = SaveStatus::Idle;
+            }
+            if let Some(then) = self.after_save.take() { then(self, window, cx); }
+            cx.notify();
+            return;
+        }
         if retry {
             if !self.flush(cx) {
                 self.confirm = Some(Confirm::SaveFailed);
@@ -2336,6 +2414,10 @@ impl Workspace {
     }
 
     pub(crate) fn save_failed_copy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_untitled() {
+            if self.save_untitled(cx) { self.confirm = None; }
+            return;
+        }
         let Some(ed) = &self.editor else { return };
         let mut doc = ed.read(cx).core.doc.clone();
         doc.title = crate::model::RichText::plain(format!("{}{}", doc.title.text, crate::l10n::tr("（恢复副本）", " (recovered copy)")));
@@ -3201,7 +3283,7 @@ impl Workspace {
             .on_mouse_up(MouseButton::Left, cx.listener(|w, _, window, cx| { if w.tabs.drop.take().is_some() { cx.notify(); } w.finish_sidebar_click(window, cx) }))
             .on_action(cx.listener(|w, _: &CloseWindow, window, cx| w.close_window(window, cx)))
             .on_action(cx.listener(|w, _: &crate::tabs::CloseTab, window, cx| w.close_front_tab(window, cx)))
-            .on_action(cx.listener(|w, _: &crate::tabs::NewTab, window, cx| { w.new_tab(None, true, window, cx); }))
+            .on_action(cx.listener(|w, _: &crate::tabs::NewTab, window, cx| { w.new_tab(None, true, false, window, cx); }))
             .on_action(cx.listener(|w, _: &crate::tabs::ReopenClosedTab, window, cx| w.reopen_closed_tab(window, cx)))
             .on_action(cx.listener(|w, _: &crate::tabs::NextTab, window, cx| w.step_tab(true, window, cx)))
             .on_action(cx.listener(|w, _: &crate::tabs::PreviousTab, window, cx| w.step_tab(false, window, cx)))
@@ -3220,9 +3302,9 @@ impl Workspace {
             .on_action(|_: &Minimize, window, _| window.minimize_window())
             .on_action(|_: &Zoom, window, _| window.zoom_window())
             .on_action(|_: &ToggleFullScreen, window, _| window.toggle_fullscreen())
-            .on_action(cx.listener(|w, _: &OpenSettings, _, cx| w.show_view(View::Settings, cx)))
-            .on_action(cx.listener(|w, _: &OpenAbout, _, cx| w.open_settings(crate::settings::Page::About, cx)))
-            .on_action(cx.listener(|w, _: &CheckForUpdates, _, cx| { w.open_settings(crate::settings::Page::About, cx); crate::update::check(true, cx); }))
+            .on_action(cx.listener(|w, _: &OpenSettings, window, cx| w.open_settings(None, window, cx)))
+            .on_action(cx.listener(|w, _: &OpenAbout, window, cx| w.open_settings(Some(crate::settings::Page::About), window, cx)))
+            .on_action(cx.listener(|w, _: &CheckForUpdates, window, cx| { w.open_settings(Some(crate::settings::Page::About), window, cx); crate::update::check(true, cx); }))
             .on_action(cx.listener(|w, _: &crate::shell::GoBack, window, cx| w.go(crate::nav_history::Dir::Back, window, cx)))
             .on_action(cx.listener(|w, _: &crate::shell::GoForward, window, cx| w.go(crate::nav_history::Dir::Forward, window, cx)))
             .on_action(cx.listener(|w, _: &crate::shell::GoUp, window, cx| w.go_up(window, cx)))
@@ -3276,7 +3358,7 @@ impl Workspace {
                 }
                 // Esc leaves 设置 (unless its filter field has the caret).
                 if ev.keystroke.key == "escape" && w.view == View::Settings && !w.settings.read(cx).settings_filter.read(cx).is_focused(window) {
-                    w.close_settings(cx);
+                    w.close_settings(window, cx);
                     cx.stop_propagation();
                     return;
                 }
