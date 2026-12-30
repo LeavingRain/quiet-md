@@ -1862,7 +1862,13 @@ impl Workspace {
         let row = r.id.clone();
         let r = Rename { id: self.note_or(&r.id), ..r };
         if commit && old.is_some_and(|o| o != title) {
-            if let Some(peer) = self.document_peers(&r.id, window, cx).first() {
+            // A tab behind (this window's or another's) holds a parked editor: its Changed is its
+            // tab's, ignored while it is behind, so setting the title there saves nothing. It takes
+            // the title in memory and the rename is made below, which writes the file and reports
+            // a failure like any other sidebar rename.
+            let parked: Vec<Entity<Editor>> = self.parked_editors(&r.id).into_iter()
+                .chain(Self::other_workspaces(cx).into_iter().flat_map(|w| w.read(cx).parked_editors(&r.id))).collect();
+            if let Some(peer) = self.document_peers(&r.id, window, cx).into_iter().find(|p| !parked.contains(p)) {
                 peer.update(cx, |e, cx| e.set_title(&title, cx));
             } else {
                 // The open document's words are on disk before its file is written with the new title.
@@ -1870,6 +1876,7 @@ impl Workspace {
                 // Shown now, written off this thread (`tree_writes.rs`); a failure comes back to this field.
                 self.rename_ahead(&row, &r.id, &title, cx);
             }
+            for peer in parked { peer.update(cx, |e, cx| e.receive_file_title(&title, cx)); }
         }
         // the keys back to the sidebar, as VS Code's Explorer keeps them: ⌘Z right away undoes the rename
         if refocus { window.focus(&self.focus, cx); }
